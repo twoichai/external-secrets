@@ -36,10 +36,12 @@ type LoadPolicyCall struct {
 }
 
 type ConjurMockClient struct {
-	AddSecretCalls  []AddSecretCall
-	LoadPolicyCalls []LoadPolicyCall
-	SecretDetails   map[string]*conjurapi.StaticSecretResponse
-	SecretValues    map[string][]byte
+	AddSecretCalls      []AddSecretCall
+	LoadPolicyCalls     []LoadPolicyCall
+	SecretDetails       map[string]*conjurapi.StaticSecretResponse
+	SecretValues        map[string][]byte
+	SecretDetailsErrors map[string]error
+	LoadPolicyError     error
 }
 
 func (mc *ConjurMockClient) AddSecret(variable, secret string) error {
@@ -51,6 +53,9 @@ func (mc *ConjurMockClient) AddSecret(variable, secret string) error {
 }
 
 func (mc *ConjurMockClient) GetStaticSecretDetails(id string) (*conjurapi.StaticSecretResponse, error) {
+	if err := mc.SecretDetailsErrors[id]; err != nil {
+		return nil, err
+	}
 	if mc.SecretDetails == nil || mc.SecretDetails[id] == nil {
 		return &conjurapi.StaticSecretResponse{
 			Annotations: map[string]string{
@@ -68,7 +73,7 @@ func (mc *ConjurMockClient) LoadPolicy(policyMode conjurapi.PolicyMode, policyID
 		PolicyID: policyID,
 		Policy:   string(body),
 	})
-	return &conjurapi.PolicyResponse{}, nil
+	return &conjurapi.PolicyResponse{}, mc.LoadPolicyError
 }
 
 func (mc *ConjurMockClient) RetrieveSecret(secret string) (result []byte, err error) {

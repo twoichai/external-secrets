@@ -18,6 +18,8 @@ package conjur
 
 import (
 	"context"
+	"errors"
+	"fmt"
 	"testing"
 
 	"github.com/cyberark/conjur-api-go/conjurapi"
@@ -163,6 +165,8 @@ func TestPushSecret(t *testing.T) {
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			mockClient := &fake.ConjurMockClient{}
+			// These cases exercise creation, not an already managed variable.
+			mockClient.SecretDetailsErrors = map[string]error{tt.expectedVar: errors.New("not found")}
 			provider := &Client{
 				store: makeAPIKeySecretStore(svcURL, "conjur-hostid", "conjur-apikey", "myconjuraccount"),
 				kube: clientfake.NewClientBuilder().
@@ -203,8 +207,98 @@ func TestPushSecret(t *testing.T) {
 					assert.Equal(t, tt.expectedPolicy, policy)
 				}
 			}
+			assert.Len(t, mockClient.LoadPolicyCalls, 1, "missing variables must retain the policy creation path")
 		})
 	}
+}
+
+func TestPushExistingManagedSecretWithoutPolicyPermission(t *testing.T) {
+	mock := &fake.ConjurMockClient{
+		SecretDetails: map[string]*conjurapi.StaticSecretResponse{
+			"data/cluster/rancher-registration-token": {
+				Annotations: map[string]string{AnnotationManagedByKey: AnnotationManagedByValue},
+			},
+		},
+		SecretValues:    map[string][]byte{"data/cluster/rancher-registration-token": []byte("old")},
+		LoadPolicyError: errors.New("policy creation denied"),
+	}
+	provider := &Client{
+		store:     makeAPIKeySecretStore(svcURL, "conjur-hostid", "conjur-apikey", "myconjuraccount"),
+		kube:      clientfake.NewClientBuilder().WithObjects(makeFakeAPIKeySecrets()...).Build(),
+		namespace: "default",
+		client:    mock,
+	}
+	ref := RemoteRef{RemoteKey: "data/cluster", Property: "rancher-registration-token", SecretKey: "token"}
+	secret := &corev1.Secret{Data: map[string][]byte{"token": []byte("new")}}
+	err := provider.PushSecret(context.Background(), secret, ref)
+	assert.NoError(t, err)
+	assert.Empty(t, mock.LoadPolicyCalls, "updating an existing managed variable must not load policy")
+	assert.Equal(t, []fake.AddSecretCall{{Variable: "data/cluster/rancher-registration-token", Value: "new"}}, mock.AddSecretCalls)
+
+	// An unchanged source must not write another version.
+	mock.SecretValues["data/cluster/rancher-registration-token"] = []byte("new")
+	mock.AddSecretCalls = nil
+	assert.NoError(t, provider.PushSecret(context.Background(), secret, ref))
+	assert.Empty(t, mock.AddSecretCalls)
+	assert.Empty(t, mock.LoadPolicyCalls)
+
+	// Do not adopt a variable lacking the ownership annotation.
+	mock.SecretDetails = map[string]*conjurapi.StaticSecretResponse{
+		"data/cluster/rancher-registration-token": {},
+	}
+	mock.SecretValues["data/cluster/rancher-registration-token"] = []byte("old")
+	assert.NoError(t, provider.PushSecret(context.Background(), secret, ref))
+	assert.Empty(t, mock.AddSecretCalls)
+	assert.Empty(t, mock.LoadPolicyCalls)
+}
+
+func TestPushMixedExistingAndMissingVariables(t *testing.T) {
+	for _, denyPolicy := range []bool{false, true} {
+		t.Run(fmt.Sprintf("denyPolicy=%t", denyPolicy), func(t *testing.T) {
+			mock := &fake.ConjurMockClient{
+				SecretDetailsErrors: map[string]error{"data/cluster/missing": errors.New("not found")},
+				SecretValues:        map[string][]byte{"data/cluster/existing": []byte("old")},
+			}
+			if denyPolicy {
+				mock.LoadPolicyError = errors.New("policy creation denied")
+			}
+			provider := &Client{
+				store:     makeAPIKeySecretStore(svcURL, "conjur-hostid", "conjur-apikey", "myconjuraccount"),
+				kube:      clientfake.NewClientBuilder().WithObjects(makeFakeAPIKeySecrets()...).Build(),
+				namespace: "default",
+				client:    mock,
+			}
+			err := provider.PushSecret(context.Background(), &corev1.Secret{Data: map[string][]byte{
+				"existing": []byte("new-existing"), "missing": []byte("new-missing"),
+			}}, RemoteRef{RemoteKey: "data/cluster"})
+			if denyPolicy {
+				assert.ErrorContains(t, err, "policy creation denied")
+				assert.Empty(t, mock.AddSecretCalls, "policy failure must occur before value writes")
+			} else {
+				assert.NoError(t, err)
+				assert.ElementsMatch(t, []fake.AddSecretCall{
+					{Variable: "data/cluster/existing", Value: "new-existing"},
+					{Variable: "data/cluster/missing", Value: "new-missing"},
+				}, mock.AddSecretCalls)
+			}
+			if assert.Len(t, mock.LoadPolicyCalls, 1) {
+				assert.Equal(t, "data", mock.LoadPolicyCalls[0].PolicyID)
+				assert.Contains(t, mock.LoadPolicyCalls[0].Policy, "id: missing")
+				assert.NotContains(t, mock.LoadPolicyCalls[0].Policy, "id: existing")
+			}
+		})
+	}
+}
+
+func TestCheckSecretsSeparatesCreationFromUpdates(t *testing.T) {
+	mock := &fake.ConjurMockClient{
+		SecretDetailsErrors: map[string]error{"data/cluster/missing": errors.New("not found")},
+		SecretValues:        map[string][]byte{"data/cluster/existing": []byte("old")},
+	}
+	updates, creates, err := checkSecrets(mock, "data/cluster", []string{"existing", "missing"}, map[string]string{"existing": "new", "missing": "new"}, "", "")
+	assert.NoError(t, err)
+	assert.Equal(t, []string{"existing", "missing"}, updates)
+	assert.Equal(t, []string{"missing"}, creates)
 }
 
 func TestCheckSecrets(t *testing.T) {
@@ -336,7 +430,7 @@ func TestCheckSecrets(t *testing.T) {
 			}
 			tt.setupMock(mock)
 
-			updates, err := checkSecrets(mock, tt.conjurSecretName, tt.conjurVars, tt.secretData, tt.property, tt.key)
+			updates, _, err := checkSecrets(mock, tt.conjurSecretName, tt.conjurVars, tt.secretData, tt.property, tt.key)
 
 			assert.NoError(t, err)
 

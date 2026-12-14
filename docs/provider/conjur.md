@@ -372,18 +372,23 @@ The `remoteRef.remoteKey` must contain at least one `/`. ESO splits it at the la
 * the part before the last `/` is the **parent policy**, which must already exist (for example `data/app1`)
 * the last segment is the name of a **policy** that ESO creates under the parent (for example `pushed`)
 
-On each sync, ESO loads a policy into the parent policy (in `POST` mode, which only adds to it). The policy contains:
+When target variables are missing (or their definitions cannot be read), ESO loads a policy into the parent policy (in `POST` mode, which only adds to it). When all targets already exist, ESO updates managed variables directly without loading policy. The generated policy contains:
 
 * one variable for each value that is pushed, annotated with `managed-by: external-secrets`
 * a `delegation/consumers` group, annotated with `editable: "true"`, which has `read` and `execute` privileges on
   those variables. To give an application access to the pushed values, add its host or layer to this group.
 
-The Secrets Manager host that the `SecretStore` uses must have permission to load policy into the parent policy
+For variable creation, the Secrets Manager host that the `SecretStore` uses must have permission to load policy into the parent policy
 (`create`) and to set the values of the variables that it creates (`update`). The host also needs `read` and
 `execute` on those variables, because ESO compares their current values before it writes. The policy grants these
 privileges only to `delegation/consumers`, so add the host to this group if it does not already have them. If ESO
 cannot read the value of a variable, it skips that variable without reporting an error, so the variable can keep an
 old value while the PushSecret still shows as synced.
+
+For pre-provisioned variables annotated with `managed-by: external-secrets`,
+the host only needs `read`, `execute`, and `update` on the variables; no policy
+`create` permission is required. Existing policies, consumer groups, and grants
+are left unchanged on this update path.
 
 ### Secret key and property
 

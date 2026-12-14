@@ -117,7 +117,7 @@ func (c *Client) PushSecret(ctx context.Context, secret *corev1.Secret, ref esv1
 	// Before we apply policy, we should check any existing secrets to make sure that if they exist, they have the "managed-by" annotation
 	// If they don't, we should leave them alone.
 	// Also, any value that hasn't changed should be removed to avoid spurious updates
-	updateVars, err := checkSecrets(conjurClient, fqSecretName, vars, values, property, key)
+	updateVars, createVars, err := checkSecrets(conjurClient, fqSecretName, vars, values, property, key)
 	if err != nil {
 		return fmt.Errorf("failed to check remote secrets: %w", err)
 	}
@@ -126,14 +126,17 @@ func (c *Client) PushSecret(ctx context.Context, secret *corev1.Secret, ref esv1
 	if len(updateVars) == 0 {
 		return nil
 	}
-	policy, err := conjurPolicy(policyName, updateVars)
-	if err != nil {
-		return fmt.Errorf("failed to generate policy: %w", err)
-	}
-
-	_, err = conjurClient.LoadPolicy(conjurapi.PolicyModePost, parentPolicy, bytes.NewReader(policy))
-	if err != nil {
-		return fmt.Errorf("failed to load policy: %w", err)
+	// Existing managed variables need only value-update privileges. Only load
+	// policy for variables whose definitions could not be found.
+	if len(createVars) > 0 {
+		policy, err := conjurPolicy(policyName, createVars)
+		if err != nil {
+			return fmt.Errorf("failed to generate policy: %w", err)
+		}
+		_, err = conjurClient.LoadPolicy(conjurapi.PolicyModePost, parentPolicy, bytes.NewReader(policy))
+		if err != nil {
+			return fmt.Errorf("failed to load policy: %w", err)
+		}
 	}
 	// if we're not given a property, store all the secrets under the k8s secret key
 	if property == "" {
@@ -165,9 +168,10 @@ func (c *Client) PushSecret(ctx context.Context, secret *corev1.Secret, ref esv1
 }
 
 // checkSecrets checks if secrets exists, if they are managed by eso, and if the values are different.
-// Returns the set of secrets that we should update/create.
-func checkSecrets(conjurClient SecretsClient, conjurSecretName string, conjurVars []string, secretData map[string]string, property, key string) ([]string, error) {
+// Returns variables to write and the subset requiring policy creation.
+func checkSecrets(conjurClient SecretsClient, conjurSecretName string, conjurVars []string, secretData map[string]string, property, key string) ([]string, []string, error) {
 	updateVars := []string{}
+	createVars := []string{}
 	for _, v := range conjurVars {
 		n := fmt.Sprintf("%s/%s", conjurSecretName, v)
 		resp, err := conjurClient.GetStaticSecretDetails(n)
@@ -175,6 +179,7 @@ func checkSecrets(conjurClient SecretsClient, conjurSecretName string, conjurVar
 			// assume doesn't exist, so we should create it
 			// Could also be no permission - but that just looks like not found, and then it should fail when we try to create it
 			updateVars = append(updateVars, v)
+			createVars = append(createVars, v)
 			continue
 		}
 		found := false
@@ -202,7 +207,7 @@ func checkSecrets(conjurClient SecretsClient, conjurSecretName string, conjurVar
 			} else {
 				value, err := esutils.JSONMarshal(secretData)
 				if err != nil {
-					return nil, err
+					return nil, nil, err
 				}
 				if secretValue == string(value) {
 					continue
@@ -216,5 +221,5 @@ func checkSecrets(conjurClient SecretsClient, conjurSecretName string, conjurVar
 		updateVars = append(updateVars, v)
 	}
 
-	return updateVars, nil
+	return updateVars, createVars, nil
 }
